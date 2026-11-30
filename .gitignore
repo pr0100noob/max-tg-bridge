@@ -1,0 +1,10 @@
+# Личные данные и сессия Max, токен бота, журналы
+data/
+.venv/
+__pycache__/
+*.pyc
+*.bak*
+*.zip
+*.log
+*.db
+settings.json
