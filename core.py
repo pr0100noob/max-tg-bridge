@@ -123,6 +123,10 @@ class Store:
         r = self.db.execute("SELECT max_chat_id FROM topics WHERE thread_id=?", (thread_id,)).fetchone()
         return r[0] if r else None
 
+    def delete_topic(self, thread_id: int) -> None:
+        self.db.execute("DELETE FROM topics WHERE thread_id=?", (thread_id,))
+        self.db.commit()
+
     def set_topic(self, chat_id: int, thread_id: int, title: str) -> None:
         self.db.execute(
             "INSERT OR REPLACE INTO topics(max_chat_id, thread_id, title) VALUES (?,?,?)",
@@ -221,6 +225,34 @@ class MaxSender:
 
     async def unreact(self, chat_id: int, msg_id: int) -> None:
         await self.client.remove_reaction(chat_id=chat_id, message_id=msg_id)
+
+    async def find_dialogs_by_name(self, name: str) -> list[int]:
+        """Id личных диалогов Max, где имя собеседника совпадает с name (без учёта регистра)."""
+        client = self.client
+        me_id = client.me.contact.id if getattr(client, "me", None) else None
+        chats = list(client.chats or [])
+        try:
+            known = {c.id for c in chats}
+            for c in await client.fetch_chats():
+                if c.id not in known:
+                    chats.append(c)
+        except Exception:  # noqa: BLE001  список из входа уже есть, остальное «по возможности»
+            pass
+        partners: dict[int, int] = {}
+        for c in chats:
+            if str(getattr(c.type, "value", c.type)) != "DIALOG":
+                continue
+            others = [u for u in (c.participants or {}) if u != me_id]
+            if len(others) == 1:
+                partners[c.id] = others[0]
+            elif me_id is not None:
+                partners[c.id] = c.id ^ me_id  # id личного чата = id одного ^ id другого
+        if not partners:
+            return []
+        users = await client.get_users(sorted(set(partners.values())))
+        names = {u.id: name_of_user(u) for u in users if u}
+        want = name.casefold().strip()
+        return [cid for cid, uid in partners.items() if (names.get(uid) or "").casefold().strip() == want]
 
     async def send(self, chat_id: int, text: str | None, media: Media | None = None) -> int | None:
         attachments = None
@@ -425,12 +457,7 @@ class Bridge:
         if not thread:
             log.debug("  пропущено: сообщение в «Общей» теме, не в теме клиента")
             return  # «Общая» тема, не диалог клиента
-        max_chat = self.store.chat_by_thread(thread)
-        if max_chat is None:
-            log.info("Сообщение в теме проигнорировано: этой темы нет в базе моста (data/bridge.db), "
-                     "поэтому неизвестно, какому клиенту в Max отвечать. Тема создаётся при новом сообщении клиента; "
-                     "ответьте в теме, которую мост создал сам.")
-            return
+        max_chat = self.store.chat_by_thread(thread)  # None: тема мосту незнакома, попробуем восстановить связь ниже
         frm = m.get("from") or {}
         if m.get("sender_chat") or frm.get("id") == ANON_ADMIN_ID:
             await self._warn_anon(thread)
@@ -451,8 +478,19 @@ class Bridge:
                 text = m["sticker"].get("emoji") or ""  # к картинке стикера добавляем его смайлик
         if not text and media_info is None:
             return
+        if text.strip().lower() == "#отвязать":
+            if max_chat is not None:
+                self.store.delete_topic(thread)
+                log.info("Связь темы с клиентом Max удалена по вашей команде (тема %s)", thread)
+                await self._reply(thread, m, "Связь этой темы с клиентом в Max удалена. Сообщения отсюда больше не уходят клиенту. "
+                                             "Новое сообщение клиента создаст новую тему.")
+            return
         if text.startswith("#"):
             return
+        if max_chat is None:
+            max_chat = await self._restore_link(thread, m)
+            if max_chat is None:
+                return
         media = None
         try:
             if media_info is not None:
@@ -517,6 +555,47 @@ class Bridge:
             if th:
                 return ("photo", th["file_id"], "sticker_preview.webp", th.get("file_size") or 0, None)
         return None
+
+    async def _restore_link(self, thread: int, m: dict) -> int | None:
+        """Тема мосту незнакома (например, создана другой копией программы): ищем клиента в Max по названию темы.
+
+        Привязываем только если в Max нашёлся РОВНО ОДИН личный диалог с таким именем. Иначе ничего не отправляем.
+        """
+        created = (m.get("reply_to_message") or {}).get("forum_topic_created") or {}
+        name = (created.get("name") or "").strip()
+        log.debug("Тема %s мосту незнакома, название от Telegram: %r", thread, name or None)
+        if not name:
+            log.info("Тема незнакома мосту, и Telegram не прислал её название: связь восстановить нельзя.")
+            await self._reply(thread, m, "Эта тема мне незнакома, и Telegram не сообщил её название, поэтому я не знаю, "
+                                         "какому клиенту отвечать. Отправьте сообщение ещё раз, не нажимая «Ответить» на другое сообщение.")
+            return None
+        try:
+            found = await self.max.find_dialogs_by_name(name)
+        except Exception as e:  # noqa: BLE001
+            log.error("Не удалось сверить название темы с диалогами Max: %s", first_line(e))
+            await self._reply(thread, m, "Не удалось найти клиента в Max по названию темы. " + explain(e))
+            return None
+        if len(found) != 1:
+            log.info("Тема %s: найдено клиентов в Max с таким именем: %s, связь не восстановлена.", thread, len(found))
+            if not found:
+                text = f"Не нашёл в Max клиента с именем «{name}», поэтому не отправил сообщение. Возможно, он сменил имя."
+            else:
+                text = (f"В Max несколько клиентов с именем «{name}», я не знаю, кому из них отвечать, "
+                        "поэтому сообщение не отправлено. Дождитесь нового сообщения нужного клиента: мост создаст для него отдельную тему.")
+            await self._reply(thread, m, text)
+            return None
+        chat_id = found[0]
+        other = self.store.topic_by_chat(chat_id)
+        if other is not None and other != thread:
+            log.info("Тема %s: у этого клиента уже есть другая тема (%s), связь не восстановлена.", thread, other)
+            await self._reply(thread, m, f"У клиента «{name}» уже есть другая тема в группе, отвечайте в ней. "
+                                         "Здесь сообщение не отправлено.")
+            return None
+        self.store.set_topic(chat_id, thread, name)
+        log.info("Тема %s привязана к клиенту Max по названию.", thread)
+        await self._reply(thread, m, f"Эта тема была мне незнакома. Нашёл в Max единственного клиента «{name}» и привязал тему к нему, "
+                                     "ваше сообщение отправляю. Если это не тот клиент, напишите в теме #отвязать.")
+        return chat_id
 
     async def _reply(self, thread: int, m: dict, text: str) -> None:
         try:
@@ -586,12 +665,17 @@ async def tg_loop(bridge: Bridge) -> None:
                 log.error("Не удалось обработать сообщение из Telegram: %s", first_line(e))
 
 
+def name_of_user(u) -> str | None:
+    """Имя пользователя Max так, как оно попадает в название темы."""
+    if u and u.names:
+        n = u.names[0]
+        return n.name or " ".join(x for x in (n.first_name, n.last_name) if x) or None
+    return None
+
+
 async def display_name(client, uid: int) -> str | None:
     try:
-        u = await client.get_user(uid)
-        if u and u.names:
-            n = u.names[0]
-            return n.name or " ".join(x for x in (n.first_name, n.last_name) if x) or None
+        return name_of_user(await client.get_user(uid))
     except Exception:  # noqa: BLE001
         pass
     return None
