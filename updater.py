@@ -33,7 +33,7 @@ VERSION_FILE = BASE / ".version"
 BAD_FILE = BASE / ".bad_version"
 PREV_DIR = BASE / ".prev"
 
-REQUIRED = {"core.py", "wizard.py", "errors.py", "updater.py", "requirements.txt"}
+REQUIRED = {"core.py", "wizard.py", "errors.py", "updater.py", "diagnose.py", "requirements.txt"}
 SKIP = {"start.bat", "start.sh"}  # выполняются прямо сейчас, подменять их на лету нельзя
 ALLOWED_SUFFIX = {".py", ".ps1", ".txt", ".md"}
 ALLOWED_NAMES = {"LICENSE"}
@@ -123,7 +123,7 @@ def _rollback(names: list[str]) -> None:
 
 def _smoke_ok() -> bool:
     try:
-        r = subprocess.run([sys.executable, "-c", "import core, errors, aiohttp, pymax"], cwd=str(BASE),
+        r = subprocess.run([sys.executable, "-c", "import core, errors, diagnose, aiohttp, pymax"], cwd=str(BASE),
                            capture_output=True, timeout=90)
         return r.returncode == 0
     except Exception:  # noqa: BLE001

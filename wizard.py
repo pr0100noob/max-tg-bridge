@@ -32,6 +32,7 @@ if os.environ.get("MAXTG_NO_UPDATE") != "1" and os.environ.get("MAXTG_UPDATED") 
     except Exception:  # noqa: BLE001  обновление не должно мешать запуску
         pass
 
+import diagnose
 from errors import explain, explain_telegram
 
 BASE = Path(__file__).resolve().parent
@@ -169,38 +170,19 @@ def confirm(prompt: str) -> bool:
 
 
 def _pip_install() -> bool:
-    """Ставит пакеты, показывая ход установки. Возвращает True при успехе."""
-    p = subprocess.Popen(
-        _pip_cmd() + ["--disable-pip-version-check"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-    )
-    tail: list[str] = []
-    assert p.stdout is not None
-    for ln in p.stdout:
-        ln = ln.rstrip()
-        tail.append(ln)
-        if ln.startswith("Collecting "):
-            say("  Скачиваю: " + ln.split()[1])
-        elif ln.startswith(("Installing collected", "Successfully installed")):
-            say("  Устанавливаю скачанное...")
-        elif ln.startswith("ERROR"):
-            say("  " + ln[:110])
-    p.wait()
-    if p.returncode != 0:
-        say("\nПоследние строки журнала установки:")
-        for ln in tail[-6:]:
-            say("  " + ln)
-    return p.returncode == 0
-
-
-def _reachable(url: str) -> bool:
-    try:
-        urllib.request.urlopen(url, timeout=8)
+    """Ставит пакеты с автоисправлением (см. diagnose.py). При неудаче объясняет причину и пишет отчёт."""
+    ok, code, pkg, log = diagnose.install_packages(REQ, say)
+    if ok:
         return True
-    except urllib.error.HTTPError:
-        return True
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return False
+    say("\nНе удалось установить пакеты.")
+    for ln in diagnose.explain_install_failure(code, pkg):
+        say("  " + ln)
+    if code == "no_wheel" and os.name == "nt":
+        say("  Закройте это окно и запустите start.bat: он сам поставит официальный Python и повторит установку.")
+    path = diagnose.write_report(["Журнал установки (последние строки):"] + log[-60:])
+    if path:
+        say(f"\nОтчёт для того, кто дал вам программу: {path}")
+    return False
 
 
 def step_check(st: dict) -> str:
@@ -219,16 +201,14 @@ def step_check(st: dict) -> str:
         if missing:
             problems.append("packages")
 
-        tg_ok = _reachable(TG_API)
+        # Проверяем тем же адресом, каким пользуется мост (запрос getMe), а не главной страницей:
+        # главная перенаправляет на другой сайт, и проверка могла падать зря.
+        tg_ok, tg_code, tg_detail = diagnose.probe(f"{TG_API}/bot0/getMe")
         say(f"{OK if tg_ok else BAD} Доступ к Telegram")
         if not tg_ok:
             problems.append("telegram")
 
-        try:
-            socket.create_connection(MAX_HOST, timeout=8).close()
-            max_ok = True
-        except OSError:
-            max_ok = False
+        max_ok, max_code, max_detail = diagnose.probe_tcp(*MAX_HOST)
         say(f"{OK if max_ok else BAD} Доступ к серверу Max")
         if not max_ok:
             problems.append("max")
@@ -259,19 +239,23 @@ def step_check(st: dict) -> str:
             say("    Linux/Mac: установите Python 3.10+ (Ubuntu: sudo apt install python3 python3-venv; Mac: brew install python)")
             say("    и запустите start.sh заново.")
         if "telegram" in problems:
-            say("  - Нет доступа к Telegram: проверьте интернет. Если Telegram у вас блокируется, включите VPN или прокси.")
+            say("  - " + diagnose.human("telegram", tg_code))
         if "max" in problems:
-            say("  - Нет доступа к серверу Max: проверьте интернет. Если соединение блокируется, включите VPN или прокси.")
+            say("  - " + diagnose.human("max", max_code))
+        if "telegram" in problems or "max" in problems:
+            rep = diagnose.write_report()
+            if rep:
+                say(f"    Подробности для того, кто дал вам программу: {rep}")
         if "disk" in problems:
             say("  - Нет прав на запись: перенесите папку программы туда, где они есть (например, на рабочий стол).")
 
         if "packages" in problems and "python" not in problems:
-            pypi_ok = _reachable("https://pypi.org/simple/")
+            pypi_ok, pypi_code, _ = diagnose.probe("https://pypi.org/simple/")
             say("  - Скачать с pypi.org и установить пакеты: aiohttp, maxapi-python и их зависимости (около 5 МБ).")
             say("    Вручную это команда:")
             say("    " + " ".join(f'"{x}"' if " " in x else x for x in _pip_cmd()))
             if not pypi_ok:
-                say("    Внимание: pypi.org сейчас недоступен. Проверьте интернет, VPN или прокси.")
+                say("    Внимание: " + diagnose.human("pypi", pypi_code))
             say()
             if pypi_ok and confirm("Скачать и установить пакеты сейчас?"):
                 say("\nУстанавливаю пакеты, это займёт до минуты...")
