@@ -573,6 +573,9 @@ def normalize_phone(raw: str) -> str | None:
 
 
 async def _login(phone: str) -> str:
+    import core
+
+    core.patch_pymax()
     from pymax import Client, ExtraConfig
 
     client = Client(

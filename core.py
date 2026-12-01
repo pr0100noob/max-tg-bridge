@@ -638,6 +638,62 @@ async def collect_media(c, message, http: aiohttp.ClientSession) -> tuple[list[M
     return media, notes
 
 
+_PYMAX_PATCHED = False
+
+
+def patch_pymax() -> None:
+    """Делает «необязательными» поля стикера, которых Max иногда не присылает.
+
+    Без этого библиотека не может разобрать ответ сервера при входе, если последнее сообщение
+    в каком-то чате это стикер без поля time (ошибка «validation errors for LoginResponse»),
+    и мост не подключается вообще. Вызывать до создания клиента Max. Повторный вызов ничего не делает.
+    """
+    global _PYMAX_PATCHED
+    if _PYMAX_PATCHED:
+        return
+    _PYMAX_PATCHED = True
+    try:
+        import importlib
+        import pkgutil
+        from typing import Optional
+
+        import pymax
+        from pydantic import BaseModel
+        from pymax.types.domain.attachments.sticker import StickerAttachment
+
+        for name in ("time", "sticker_type", "audio", "width", "height"):
+            field = StickerAttachment.model_fields.get(name)
+            if field is not None and field.is_required():
+                field.default = None
+                field.annotation = Optional[field.annotation]
+        for mod in pkgutil.walk_packages(pymax.__path__, "pymax."):
+            try:
+                importlib.import_module(mod.name)
+            except Exception:  # noqa: BLE001
+                pass
+        models: list = []
+        seen: set = set()
+
+        def walk(cls) -> None:
+            for sub in cls.__subclasses__():
+                if sub not in seen:
+                    seen.add(sub)
+                    models.append(sub)
+                    walk(sub)
+
+        walk(BaseModel)
+        models = [m for m in models if m.__module__.startswith("pymax")]
+        StickerAttachment.model_rebuild(force=True)
+        for _ in range(5):  # модели вложены друг в друга (стикер, сообщение, чат, ответ входа): пересобираем с запасом
+            for m in models:
+                try:
+                    m.model_rebuild(force=True)
+                except Exception:  # noqa: BLE001
+                    pass
+    except Exception as e:  # noqa: BLE001
+        log.warning("Не удалось применить поправку для стикеров библиотеки Max: %s", first_line(e))
+
+
 def _is_fatal_max_error(e: BaseException) -> bool:
     """Ошибки, при которых повторять бессмысленно: нужен человек (пароль, вход, регистрация)."""
     name = type(e).__name__
@@ -671,6 +727,7 @@ async def run_max(cfg: dict, bridge: Bridge, phone: str, sms_provider=None, pass
 
 
 async def run_max_once(cfg: dict, bridge: Bridge, phone: str, sms_provider, password_provider, started: float) -> None:
+    patch_pymax()
     from pymax import Client, ExtraConfig, Message
 
     skip_older = float(cfg.get("ignore_older_than_start_seconds", 300))
