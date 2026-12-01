@@ -122,7 +122,7 @@ def tg_api(token: str, method: str, http_timeout: int = 30, **params):
         url, data=json.dumps(params).encode(), headers={"Content-Type": "application/json"}
     )
     try:
-        with urllib.request.urlopen(req, timeout=http_timeout) as r:
+        with urllib.request.urlopen(req, timeout=http_timeout, context=diagnose.tls_context()) as r:
             body = json.load(r)
     except urllib.error.HTTPError as e:
         try:
@@ -204,6 +204,12 @@ def step_check(st: dict) -> str:
         # Проверяем тем же адресом, каким пользуется мост (запрос getMe), а не главной страницей:
         # главная перенаправляет на другой сайт, и проверка могла падать зря.
         tg_ok, tg_code, tg_detail = diagnose.probe(f"{TG_API}/bot0/getMe")
+        if not tg_ok and tg_code == "cert" and not diagnose.has_certifi() and not missing:
+            # В Windows может не быть нужного корневого сертификата. Необязательное дополнение certifi это обходит
+            # без отключения проверки. Не получилось: ничего страшного, идём дальше.
+            say("  Проверяю список сертификатов: ставлю необязательное дополнение certifi...")
+            if diagnose.ensure_certifi():
+                tg_ok, tg_code, tg_detail = diagnose.probe(f"{TG_API}/bot0/getMe")
         say(f"{OK if tg_ok else BAD} Доступ к Telegram")
         if not tg_ok:
             problems.append("telegram")
@@ -267,9 +273,21 @@ def step_check(st: dict) -> str:
                 say("\nХорошо, ничего не сделано. Без этих пакетов программа работать не сможет.")
 
         say()
-        ch = choose([("1", "Проверить ещё раз"), ("0", "Вернуться в меню")])
+        # Сеть (Telegram, Max) только предупреждает: установку и настройку она не блокирует,
+        # а настоящую связь покажут следующие шаги.
+        only_network = all(p in ("telegram", "max") for p in problems)
+        options = [("1", "Проверить ещё раз")]
+        if only_network:
+            options.append(("2", "Продолжить, несмотря на предупреждение"))
+        options.append(("0", "Вернуться в меню"))
+        ch = choose(options)
         if ch == "0":
             return "menu"
+        if ch == "2":
+            st["checked"] = True
+            save(st)
+            say("\nХорошо, продолжаем. Если связи нет, следующие шаги подскажут, что сделать.")
+            return "ok"
         say()
 
 

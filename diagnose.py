@@ -77,10 +77,45 @@ def classify(exc: BaseException) -> str:
     return "other"
 
 
+def has_certifi() -> bool:
+    try:
+        import certifi  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def tls_context() -> ssl.SSLContext:
+    """Проверка сертификатов ВКЛЮЧЕНА всегда. Доверяем хранилищу системы и, если установлен необязательный пакет
+    certifi, ещё и списку корневых сертификатов Mozilla: на части компьютеров хранилище Windows устарело и не
+    содержит нужного корня, хотя сертификат сайта настоящий."""
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(certifi.where())
+    except Exception:  # noqa: BLE001  нет certifi: остаётся хранилище системы
+        pass
+    return ctx
+
+
+def ensure_certifi(timeout: int = 180) -> bool:
+    """Пробует поставить необязательный пакет certifi. Любая неудача допустима и никому не мешает."""
+    if has_certifi():
+        return True
+    try:
+        subprocess.run(_pip_base() + ["install", "certifi", "--disable-pip-version-check", "-q"],
+                       capture_output=True, timeout=timeout)
+        import importlib
+        importlib.invalidate_caches()
+    except Exception:  # noqa: BLE001
+        return False
+    return has_certifi()
+
+
 def probe(url: str, timeout: int = 8) -> tuple[bool, str, str]:
     """(доступно, код_причины, подробности). Любой ответ сервера, даже ошибка 404, считается «доступно»."""
     try:
-        urllib.request.urlopen(url, timeout=timeout).close()
+        urllib.request.urlopen(url, timeout=timeout, context=tls_context()).close()
         return True, "", ""
     except urllib.error.HTTPError:
         return True, "", ""
@@ -125,9 +160,14 @@ def human(kind: str, code: str, host: str = "") -> str:
     h = host or HOSTS.get(kind, "")
     if code == "cert":
         who = cert_issuer(h)
-        whose = (f"Вместо сертификата {h} предъявлен сертификат от «{who}». "
-                 if who else f"Предъявлен чужой сертификат вместо сертификата {h}. ")
-        return (whose + "Значит, защищённое соединение перехватывает антивирус, фильтр сети или провайдер, "
+        whose = f"«{who}»" if who else "неизвестного издателя"
+        if not has_certifi():
+            return (f"Сертификат {h} выдан {whose}, но в Windows нет нужного корневого сертификата "
+                    "(хранилище устарело). Программа может обойти это, поставив необязательное дополнение certifi: "
+                    "запустите start.bat ещё раз при работающем интернете. Проверка сертификата при этом остаётся "
+                    "включённой.")
+        return (f"Сертификат {h} выдан {whose}, но ему не доверяют ни Windows, ни список сертификатов Mozilla. "
+                "Обычно это значит, что защищённое соединение перехватывает антивирус, фильтр сети или провайдер, "
                 "и передавать через него данные бота небезопасно. Отключите проверку HTTPS в антивирусе для этого "
                 "сайта, включите VPN на весь компьютер или подключитесь к другой сети.")
     if code == "proxy":

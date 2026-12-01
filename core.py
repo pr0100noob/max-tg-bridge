@@ -18,6 +18,7 @@ from pathlib import Path
 
 import aiohttp
 
+import diagnose
 from errors import explain
 
 BASE = Path(__file__).resolve().parent
@@ -946,7 +947,8 @@ async def run_bridge(settings: dict, sms_provider=None, password_provider=None) 
     }
     DATA.mkdir(exist_ok=True)
     store = Store(DATA / "bridge.db")
-    async with aiohttp.ClientSession() as session:
+    # Проверка сертификатов включена; список доверенных = система плюс certifi, если он установлен (см. diagnose.py)
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=diagnose.tls_context())) as session:
         tg = Tg(settings["bot_token"], session)
         bridge = Bridge(cfg, tg, store, None)
         tasks = [
