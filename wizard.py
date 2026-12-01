@@ -19,6 +19,19 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+# Автообновление с GitHub при каждом запуске, без вопросов (подробности в updater.py).
+# Любая ошибка здесь не мешает запуску. MAXTG_NO_UPDATE=1 отключает проверку (нужно для проверок кода).
+if os.environ.get("MAXTG_NO_UPDATE") != "1" and os.environ.get("MAXTG_UPDATED") != "1":
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import updater
+
+        if updater.check_and_update():
+            sys.exit(subprocess.call([sys.executable, str(Path(__file__).resolve())] + sys.argv[1:],
+                                     env=dict(os.environ, MAXTG_UPDATED="1")))
+    except Exception:  # noqa: BLE001  обновление не должно мешать запуску
+        pass
+
 from errors import explain, explain_telegram
 
 BASE = Path(__file__).resolve().parent

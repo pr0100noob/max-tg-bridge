@@ -8,3 +8,9 @@ __pycache__/
 *.log
 *.db
 settings.json
+
+# служебные файлы автообновления (создаются у пользователя)
+.version
+.bad_version
+.prev/
+*.new
