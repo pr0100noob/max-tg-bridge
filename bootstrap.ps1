@@ -25,10 +25,12 @@ function Stop-Here([string]$msg) {
     exit 1
 }
 
-# Проверяет, что exe запускается и это Python 3.10 или новее. Возвращает путь к python.exe или $null.
-function Test-PyExe([string]$exe, [string[]]$pre) {
+# Проверяет, что exe запускается и версия Python от 3.10 до 3.$maxMinor. Возвращает путь к python.exe или $null.
+# Для готовой рабочей папки верхняя граница не нужна (99), для выбора Python под новую папку берём 3.13:
+# у слишком новых версий Python нужные пакеты ещё не всегда успевают выпустить готовые сборки.
+function Test-PyExe([string]$exe, [string[]]$pre, [int]$maxMinor = 99) {
     try {
-        $out = & $exe @pre "-c" "import sys; print(sys.executable); print(int(sys.version_info[:2] >= (3,10)))" 2>$null
+        $out = & $exe @pre "-c" "import sys; print(sys.executable); print(int((3,10) <= sys.version_info[:2] <= (3,$maxMinor)))" 2>$null
         if ($LASTEXITCODE -ne 0) { return $null }
         $lines = @($out)
         if ($lines.Count -ge 2 -and "$($lines[1])".Trim() -eq "1") { return "$($lines[0])".Trim() }
@@ -36,16 +38,20 @@ function Test-PyExe([string]$exe, [string[]]$pre) {
     return $null
 }
 
+$MaxPyMinor = 13
+
 function Find-Python {
     if ($fakeNoPython) { return $null }
-    $r = Test-PyExe "py" @("-3"); if ($r) { return $r }
+    foreach ($v in @("3.13", "3.12", "3.11", "3.10")) {
+        $r = Test-PyExe "py" @("-$v") $MaxPyMinor; if ($r) { return $r }
+    }
     foreach ($n in @("python", "python3")) {
-        $r = Test-PyExe $n @(); if ($r) { return $r }
+        $r = Test-PyExe $n @() $MaxPyMinor; if ($r) { return $r }
     }
     $dirs = Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
     foreach ($d in $dirs) {
         $exe = Join-Path $d.FullName "python.exe"
-        if (Test-Path $exe) { $r = Test-PyExe $exe @(); if ($r) { return $r } }
+        if (Test-Path $exe) { $r = Test-PyExe $exe @() $MaxPyMinor; if ($r) { return $r } }
     }
     return $null
 }
@@ -58,11 +64,13 @@ function Test-Packages {
 }
 
 # Официальный Python, который ставит эта программа (для вашей учётной записи, без прав администратора)
+$officialTag = "Python" + (($PyVersion -split "\.")[0..1] -join "")
+$officialSuffix = switch ($arch) { "ARM64" { "-arm64" } "x86" { "-32" } default { "" } }
+$officialDir = Join-Path $officialRoot "$officialTag$officialSuffix"
+
 function Find-OfficialPython {
-    $tag = "Python" + (($PyVersion -split "\.")[0..1] -join "")
-    $suffix = switch ($arch) { "ARM64" { "-arm64" } "x86" { "-32" } default { "" } }
-    $exe = Join-Path $officialRoot "$tag$suffix\python.exe"
-    if ((Test-Path $exe) -and (Test-PyExe $exe @())) { return $exe }
+    $exe = Join-Path $officialDir "python.exe"
+    if ((Test-Path $exe) -and (Test-PyExe $exe @() $MaxPyMinor)) { return $exe }
     return $null
 }
 
@@ -96,7 +104,7 @@ function Install-OfficialPython {
         exit 0
     }
     Say "Устанавливаю Python, это займёт 1-2 минуты..."
-    $p = Start-Process -FilePath $tmp -ArgumentList @("/quiet", "InstallAllUsers=0", "PrependPath=1", "Include_launcher=0", "Include_test=0", "Include_doc=0") -Wait -PassThru
+    $p = Start-Process -FilePath $tmp -ArgumentList @("/quiet", "InstallAllUsers=0", "PrependPath=0", "Include_launcher=0", "Include_test=0", "Include_doc=0") -Wait -PassThru
     Remove-Item $tmp -ErrorAction SilentlyContinue
     if ($p.ExitCode -ne 0) {
         Stop-Here "Установщик Python завершился с ошибкой (код $($p.ExitCode)).`n  Что сделать: установите Python вручную с https://www.python.org/downloads/ (отметьте «Add python.exe to PATH») и запустите start.bat снова."
@@ -191,9 +199,10 @@ if ($needPython -or $needVenv -or $needPkgs) {
         & $venvPy $diag install $req
         $rc = $LASTEXITCODE
         if ($rc -eq 2) {
-            # для этого Python нет готовых пакетов: пробуем официальный Python (согласие на это дано в начале)
-            $base = "$(& $venvPy -c 'import sys; print(sys.base_prefix)' 2>$null)".Trim()
-            if ((-not $base) -or (-not $base.StartsWith($officialRoot, [StringComparison]::OrdinalIgnoreCase))) {
+            # для этого Python нет готовых пакетов: пробуем наш официальный Python (согласие на это дано в начале).
+            # Пропускаем, только если рабочая папка уже построена именно на нём: повторять то же самое бессмысленно.
+            $base = "$(& $venvPy -c 'import sys; print(sys.base_prefix)' 2>$null)".Trim().TrimEnd('\')
+            if ((-not $base) -or ($base -ne $officialDir)) {
                 Say ""
                 Say "Ставлю официальный Python $PyVersion и повторяю установку."
                 $off = Find-OfficialPython

@@ -96,12 +96,40 @@ def probe_tcp(host: str, port: int, timeout: int = 8) -> tuple[bool, str, str]:
         return False, classify(e), f"{type(e).__name__}: {e}"[:200]
 
 
+def cert_issuer(host: str, port: int = 443, timeout: int = 8) -> str:
+    """Кто выдал сертификат, который предъявляет узел. Только чтение: соединение открывается без передачи
+    данных и сразу закрывается. Если определить нельзя, возвращает пустую строку."""
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((host, port), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as s:
+                der = s.getpeercert(binary_form=True)
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
+            f.write(ssl.DER_cert_to_PEM_cert(der))
+            name = f.name
+        try:
+            info = ssl._ssl._test_decode_cert(name)  # type: ignore[attr-defined]  # закрытая функция CPython
+        finally:
+            os.unlink(name)
+        parts = [v for rdn in info.get("issuer", ()) for (k, v) in rdn if k in ("organizationName", "commonName")]
+        return ", ".join(dict.fromkeys(parts))[:120]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def human(kind: str, code: str, host: str = "") -> str:
     """Причина отказа простым языком и что делать."""
     h = host or HOSTS.get(kind, "")
     if code == "cert":
-        return (f"Сертификат {h} не принят: антивирус или фильтр сети подменяет защищённое соединение. "
-                "Отключите проверку HTTPS в антивирусе или подключитесь к другой сети.")
+        who = cert_issuer(h)
+        whose = (f"Вместо сертификата {h} предъявлен сертификат от «{who}». "
+                 if who else f"Предъявлен чужой сертификат вместо сертификата {h}. ")
+        return (whose + "Значит, защищённое соединение перехватывает антивирус, фильтр сети или провайдер, "
+                "и передавать через него данные бота небезопасно. Отключите проверку HTTPS в антивирусе для этого "
+                "сайта, включите VPN на весь компьютер или подключитесь к другой сети.")
     if code == "proxy":
         return (f"Прокси-сервер отказал в доступе к {h}. Проверьте настройки прокси в Windows "
                 "(Параметры, Сеть, Прокси) или отключите его.")
@@ -123,7 +151,9 @@ def human(kind: str, code: str, host: str = "") -> str:
 
 def sanitize(text: str) -> str:
     text = re.sub(r"\d{6,}:[A-Za-z0-9_-]{30,}", "<токен>", text)           # токен Telegram-бота
-    text = re.sub(r"(?<![\w.])\+?\d[\d\s()-]{9,}\d", "<номер>", text)        # телефоны и длинные числа
+    # телефоны: с плюсом или российский вид 8/7 и 10 цифр; даты и время (2026-12-01 18:35:28) не задеваем
+    text = re.sub(r"\+\d[\d\s()-]{8,}\d", "<номер>", text)
+    text = re.sub(r"(?<![\w.:-])[78][\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}(?![\w:-])", "<номер>", text)
     text = re.sub(r"(//)[^/\s:@]+:[^/\s@]+@", r"\1***@", text)               # пароль в адресе прокси
     names = {getpass.getuser(), Path.home().name}
     for n in filter(None, names):
@@ -222,6 +252,12 @@ def install_packages(req: Path, say=print) -> tuple[bool, str, str, list[str]]:
 def explain_install_failure(code: str, pkg: str) -> list[str]:
     """Понятный текст о том, почему пакеты не встали и что делать."""
     who = f" «{pkg}»" if pkg else ""
+    if code == "no_wheel" and sys.version_info[:2] > (3, 13):
+        return [
+            f"Ваш Python {platform.python_version()} слишком новый: для него ещё нет готового пакета{who}, "
+            "а собрать его на этом компьютере нечем.",
+            "Решение: Python 3.12 или 3.13 (на Windows его поставит start.bat рядом с вашим, ваш при этом не меняется).",
+        ]
     if code == "no_wheel":
         return [
             f"Для вашего Python ({python_info()}) нет готового пакета{who}, а собрать его на этом компьютере нечем.",
@@ -271,6 +307,8 @@ def write_report(extra: list[str] | None = None) -> Path | None:
         url = "https://api.telegram.org/bot0/getMe" if kind == "telegram" else f"https://{HOSTS[kind]}/"
         ok, c, d = probe(url, 8)
         lines.append(f"  {HOSTS[kind]}: {'доступен' if ok else 'НЕТ (' + c + '): ' + d}")
+        if not ok and c == "cert":
+            lines.append(f"    сертификат выдан: {cert_issuer(HOSTS[kind]) or 'определить не удалось'}")
     ok, c, d = probe_tcp(HOSTS["max"], 443, 8)
     lines.append(f"  {HOSTS['max']}:443: {'доступен' if ok else 'НЕТ (' + c + '): ' + d}")
     if extra:
