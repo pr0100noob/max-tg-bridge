@@ -415,13 +415,21 @@ class Bridge:
             await self._handle_tg_reaction(upd["message_reaction"])
             return
         m = upd.get("message")
-        if not m or m.get("chat", {}).get("id") != self.group:
+        if not m:
+            return
+        if m.get("chat", {}).get("id") != self.group:
+            log.debug("Telegram: сообщение не из вашей группы (чат %s), пропущено", m.get("chat", {}).get("id"))
             return
         thread = m.get("message_thread_id")
+        log.debug("Telegram: сообщение в группе (тема %s, автор %s)", thread, (m.get("from") or {}).get("id"))
         if not thread:
+            log.debug("  пропущено: сообщение в «Общей» теме, не в теме клиента")
             return  # «Общая» тема, не диалог клиента
         max_chat = self.store.chat_by_thread(thread)
         if max_chat is None:
+            log.info("Сообщение в теме проигнорировано: этой темы нет в базе моста (data/bridge.db), "
+                     "поэтому неизвестно, какому клиенту в Max отвечать. Тема создаётся при новом сообщении клиента; "
+                     "ответьте в теме, которую мост создал сам.")
             return
         frm = m.get("from") or {}
         if m.get("sender_chat") or frm.get("id") == ANON_ADMIN_ID:
